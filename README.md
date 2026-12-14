@@ -82,6 +82,65 @@ To get shell access to the build environment (useful for debugging):
 ./build.sh shell
 ```
 
+## ath10k recovery watchdog
+
+After a radio restart, a Wi-Fi client can remain associated while traffic
+has stopped. See the [upstream AP recovery discussion](https://lore-kernel.gnuweeb.org/ath10k/20261210113649.3085487-1-fmaurer@disroot.org/T/).
+This workaround asks affected clients to reconnect. It cannot prevent
+firmware failures and can briefly interrupt healthy older sessions.
+
+The shared overlay installs `/etc/init.d/ath10k-recovery` and
+`/usr/libexec/ath10k-recovery`. OpenWrt enables the service during image
+assembly. Each detected ath10k AHB or PCI radio has its own `procd` worker.
+The `ieee80211/95-ath10k-recovery` hotplug hook rescans on PHY addition and
+removal, including after boot. It respects manual stops and disabled services.
+
+The default `ipq40xx` profile covers hAP ac² and cAP ac. Discovery uses
+the driver and device links under `/sys/class/ieee80211`. There is no host,
+radio number, band, SSID or interface list to maintain. The same image also
+covers devices serving Wi-Fi alongside other roles, such as a gateway.
+Only hostapd interfaces belonging to the recovered radio are eligible.
+Other Wi-Fi drivers and devices without ath10k have no workers.
+
+* Follow live kernel messages with `logread`. Only a matching radio's
+  `device successfully recovered` message triggers a check. Use uptime
+  at receipt, since kernel timestamps can drift relative to uptime. A
+  separate reader timestamps notices even while a recovery is in progress.
+* Wait five seconds. Recheck each station with `iw` and verify its radio
+  immediately before the hostapd request. Prefer `associated at [boottime]`
+  over station age. Skip associations from the event second or later.
+  Use `connected time` only if the timestamp is absent. Leave existing
+  hostapd bans untouched.
+* Limit each `ubus` or `iw` command to four seconds, including lookups.
+  The timer uses BusyBox ash's timed read. No timeout package is required.
+  On shutdown the worker stops its command, timer, collector and log reader.
+* Scan hostapd three times, waiting two seconds between scans. This catches
+  late interfaces even after a successful first scan. Skip interfaces that
+  were processed successfully and retry failures within those three scans.
+  Keep unresolved errors even if an interface disappears. Only accepted
+  interface and client pairs enter a five-minute cooldown. A new event
+  can still retry failed clients and reach newly visible ones. A worker
+  restart clears its cooldowns.
+* The `ath10k-recovery` syslog summary counts accepted requests and
+  unresolved errors. `attempts` counts scans. `complete` and `partial`
+  describe request processing. Neither confirms a client reconnected.
+  `failed` means errors prevented all requests, `idle` means none were
+  needed, and `suppressed` indicates a cooldown.
+
+The offline suite simulates sysfs, kernel messages, station lists and
+hostapd responses. It covers late radios and interfaces, queued events, retries,
+ban preservation, client changes, concurrent recovery, logging, stalled
+commands and shutdown. Run it from the project root using macOS sh or
+BusyBox ash with timed read support.
+
+```bash
+set -euo pipefail
+umask 077
+logdir=$(mktemp -d "${TMPDIR:-/tmp}/ath10k-recovery-tests.XXXXXX")
+logfile="$logdir/tests.log"
+sh tests/ath10k_recovery.sh 2>&1 | tee "$logfile"
+```
+
 ## ath10k AQL mitigation
 
 The image includes a test mitigation for ath10k Wi-Fi stalls where the kernel logs

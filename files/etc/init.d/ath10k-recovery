@@ -1,0 +1,30 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+USE_PROCD=1
+
+start_service() {
+	local radio driver device phy
+	# Arm hotplug before discovery, including when no PHY exists yet.
+	: > /var/run/ath10k-recovery.active || return 1
+	[ -d /sys/module/ath10k_core ] || return 0
+
+	# A slow or unavailable hostapd interface must not block other radios.
+	for radio in /sys/class/ieee80211/*; do
+		[ -L "$radio/device/driver" ] || continue
+		driver=$(readlink -f "$radio/device/driver") || continue
+		case "${driver##*/}" in ath10k_ahb|ath10k_pci) ;; *) continue ;; esac
+		device=$(readlink -f "$radio/device") || continue
+		phy=${radio##*/}
+		procd_open_instance "$phy"
+		procd_set_param command /usr/libexec/ath10k-recovery "$phy" "${device##*/}"
+		procd_set_param respawn 3600 5 0
+		procd_set_param term_timeout 15
+		procd_set_param stderr 1
+		procd_close_instance
+	done
+}
+
+stop_service() {
+	rm -f /var/run/ath10k-recovery.active
+}

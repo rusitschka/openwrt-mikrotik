@@ -1,0 +1,229 @@
+#!/bin/sh
+# One procd instance per ath10k radio. Follow live recovery notices only.
+set -f
+umask 077
+phy=$1
+device=$2
+radio=/sys/class/ieee80211/$phy
+state=$(mktemp -d /tmp/ath10k-recovery.XXXXXX) || exit 1
+reader=
+collector=
+timer=
+job=
+cooldowns=
+
+log() {
+	logger -t ath10k-recovery "$phy $*"
+}
+
+cleanup() {
+	trap '' INT TERM
+	for pid in $timer $job $collector $reader; do
+		kill -KILL "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+	done
+	rm -rf "$state"
+}
+
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+mkfifo "$state/log" "$state/events" "$state/clock" || exit 1
+exec 3<>"$state/clock"
+
+# ash can interrupt wait on TERM. Keep the actual command and timer as
+# direct children so both are reaped even if a ubus lookup never returns.
+delay() {
+	sleep "$1" &
+	timer=$!
+	wait "$timer" || exit 1
+	timer=
+}
+
+bounded() {
+	local rc
+	"$@" </dev/null > "$state/output" 3>&- &
+	job=$!
+	# OpenWrt ash has timed read even on images without the timeout applet.
+	# Nothing writes to this FIFO. The timer needs no child of its own.
+	( read -r -t 4 unused <&3 || kill -KILL "$job" 2>/dev/null ) &
+	timer=$!
+	wait "$job" 2>/dev/null
+	rc=$?
+	job=
+	kill -KILL "$timer" 2>/dev/null
+	wait "$timer" 2>/dev/null
+	timer=
+	[ "$rc" != 137 ] || log "$1 command killed at deadline"
+	return "$rc"
+}
+
+uptime_seconds() {
+	local seconds rest
+	read -r seconds rest < /proc/uptime || return 1
+	echo "${seconds%%.*}"
+}
+
+# Retain a failure until the same operation succeeds. Disappearing interfaces
+# and clients must not turn a partial result into a successful one.
+resolve() {
+	local key keep=
+	[ -n "$pending" ] || return 0
+	for key in $pending; do
+		[ "$key" = "$1" ] || keep="$keep $key"
+	done
+	pending=$keep
+}
+
+failed() {
+	case " $pending " in *" $1 "*) ;; *) pending="$pending $1" ;; esac
+	log "$2"
+}
+
+request_reconnect() {
+	local iface="$1" mac="$2" key="$1/$2" now status
+	if ! bounded iw dev "$iface" station get "$mac"; then
+		failed "$key" "$iface station recheck failed or client left"
+		return
+	fi
+	now=$(uptime_seconds) || { failed "$key" "uptime unavailable"; return; }
+	# mac80211 may keep an old station record across a new association.
+	# Compare the current association with receipt time on the same boot clock.
+	status=$(awk -v addr="$mac" -v start="$received" -v age="$((now - received))" '
+		/^Station / { selected = ($2 == addr); next }
+		!selected { next }
+		$1 == "associated:" && $2 == "no" { detached=1 }
+		$1 == "associated" && $2 == "at" && $3 == "[boottime]:" {
+			has_stamp=1
+			if ($4 ~ /^[0-9]+[.][0-9]+s$/) stamp=$4+0
+		}
+		$1 == "connected" && $2 == "time:" && $3 ~ /^[0-9]+$/ { seconds=$3 }
+		END {
+			if (detached) print "skip"
+			else if (has_stamp) {
+				if (stamp > 0) print (stamp < start ? "old" : "skip")
+			} else if (seconds != "") print (seconds > age ? "old" : "skip")
+		}' "$state/output")
+	case "$status" in
+		skip) resolve "$key"; return ;;
+		old) ;;
+		*) failed "$key" "$iface missing or invalid association data"; return ;;
+	esac
+
+	if [ "$(readlink -f "/sys/class/net/$iface/phy80211")" != "$phy_path" ]; then
+		failed "$key" "$iface radio changed during station check"
+		return
+	fi
+
+	# Omitting ban_time preserves existing hostapd bans. Zero would clear them.
+	if ! bounded ubus -t 3 call "hostapd.$iface" del_client \
+		"{\"addr\":\"$mac\",\"reason\":3,\"deauth\":true}"; then
+		failed "$key" "$iface reconnect request failed"
+		return
+	fi
+	resolve "$key"
+	accepted="$accepted $key"
+	sent=$((sent + 1))
+}
+
+attempt_recovery() {
+	local path phy_path objects object iface clients mac matched=0
+	path=$(readlink -f "$radio/device")
+	phy_path=$(readlink -f "$radio")
+	if [ -z "$phy_path" ] || [ "${path##*/}" != "$device" ]; then
+		failed radio "radio mapping changed or unavailable"
+		return
+	fi
+	resolve radio
+	if ! bounded ubus -t 3 list 'hostapd.*'; then
+		failed lookup "hostapd lookup failed"
+		return
+	fi
+	objects=$(cat "$state/output")
+	for object in $objects; do
+		case "$object" in hostapd.*) ;; *) continue ;; esac
+		iface=${object#hostapd.}
+		case "$iface" in ''|*[!a-zA-Z0-9_.-]*) continue ;; esac
+		[ "$(readlink -f "/sys/class/net/$iface/phy80211")" = "$phy_path" ] || continue
+		matched=1
+		case " $scanned " in *" $iface "*) continue ;; esac
+		if ! bounded iw dev "$iface" station dump; then
+			failed "dump/$iface" "$iface station dump failed"
+			continue
+		fi
+		resolve "dump/$iface"
+		clients=$(awk '
+			/^Station / && length($2) == 17 && $2 != "00:00:00:00:00:00" &&
+				$2 ~ /^[[:xdigit:]][02468aAcCeE](:[[:xdigit:]][[:xdigit:]])+$/ { print $2 }' "$state/output")
+		for mac in $clients; do
+			case " $accepted " in *" $iface/$mac "*) continue ;; esac
+			case " $cooled " in *" $iface/$mac "*) suppressed=1; continue ;; esac
+			request_reconnect "$iface" "$mac"
+		done
+		# Only revisit interfaces with unresolved station requests.
+		case "$pending" in *" $iface/"*) ;; *) scanned="$scanned $iface" ;; esac
+	done
+	if [ "$matched" = 0 ]; then
+		failed lookup "no matching hostapd interface"
+	else
+		resolve lookup
+	fi
+}
+
+recover() {
+	local received="$1" scanned= accepted= sent=0 pending= attempt now result entry key keep= cooled= suppressed=0
+	# Cool down only accepted interface/client pairs, never an entire radio.
+	for entry in $cooldowns; do
+		[ "${entry%%/*}" -gt "$received" ] || continue
+		keep="$keep $entry"
+		cooled="$cooled ${entry#*/}"
+	done
+	cooldowns=$keep
+	delay 5
+	# hostapd may publish the BSSes of one radio at different times.
+	for attempt in 1 2 3; do
+		attempt_recovery
+		[ "$attempt" = 3 ] || delay 2
+	done
+
+	if [ "$sent" -gt 0 ]; then
+		now=$(uptime_seconds) || now=$received
+		for key in $accepted; do
+			cooldowns="$cooldowns $((now + 300))/$key"
+		done
+		result=complete
+		[ -z "$pending" ] || result=partial
+	elif [ -n "$pending" ]; then
+		result=failed
+	elif [ "$suppressed" = 1 ]; then
+		result=suppressed
+	else
+		result=idle
+	fi
+	set -- $pending
+	log "recovery $result attempts=$attempt accepted=$sent errors=$#"
+}
+
+# Timestamp at intake, even while the worker is waiting or retrying.
+# Kernel timestamps can drift relative to the association boot clock.
+logread -f -z 0 -e 'device successfully recovered$' > "$state/log" &
+reader=$!
+awk -v dev="$device:" '
+	!sub(/^[A-Za-z]+ [A-Za-z]+ +[0-9]+ [0-9:]+ [0-9]+ kern\.info kernel: /, "") { next }
+	/^\[ *[0-9]+\.[0-9]+\] ath10k_(ahb|pci) [A-Za-z0-9:._-]+: device successfully recovered$/ &&
+		$(NF-3) == dev {
+			ok = (getline stamp < "/proc/uptime")
+			close("/proc/uptime")
+			sub(/[. ].*/, "", stamp)
+			if (ok == 1 && stamp ~ /^[0-9]+$/) print stamp
+			else print "invalid"
+			fflush()
+		}' < "$state/log" > "$state/events" &
+collector=$!
+while IFS= read -r received; do
+	case "$received" in
+		''|*[!0-9]*) log "uptime unavailable" ;;
+		*) recover "$received" ;;
+	esac
+done < "$state/events"
+log "kernel log stream ended, exiting for procd restart"
+exit 1

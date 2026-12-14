@@ -1,0 +1,8 @@
+# OpenWrt sources this on PHY registration and removal. Respect manual stops.
+case "$ACTION" in
+	add|remove)
+		if [ -f /var/run/ath10k-recovery.active ] && /etc/init.d/ath10k-recovery enabled; then
+			/etc/init.d/ath10k-recovery reload
+		fi
+		;;
+esac
