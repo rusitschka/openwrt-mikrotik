@@ -28,10 +28,8 @@ do
     [ -n "$PATCH" ] || continue
     wget -O /tmp/openwrt.patch "$PATCH"
     PATCH_BASE=$(git rev-parse HEAD)
-    # PR #26652 also bumps main's hostapd release from 4 to 5.
-    # v25.12.6 already ships release 6. Backport only the reviewed FT patch.
-    if [ "$PATCH" = "https://github.com/openwrt/openwrt/pull/26652.patch" ] &&
-        [ "$OPENWRT_VERSION" = v25.12.6 ]
+    # Only backport the reviewed FT patch from PR #26652, preserving the hostapd release.
+    if [ "$PATCH" = "https://github.com/openwrt/openwrt/pull/26652.patch" ]
     then
         FT_PATCH=package/network/services/hostapd/patches/968-ft-defer-PTK-installation-for-unassociated-AP-clients.patch
         FT_SHA256=299bae358ed163a8f7e5e15f9354d8986d385dea4a0ed22cf55030e53ba705c7
